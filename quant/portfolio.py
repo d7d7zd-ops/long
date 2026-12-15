@@ -81,6 +81,7 @@ def benchmark_ew(f: dict, start: str = "2001-01-01") -> pd.Series:
 
 
 def perf(r: pd.Series, spy: pd.Series, label: str) -> dict:
+    """spy: 基准日收益（SPY 或 IWM）"""
     r = r.dropna()
     spy = spy.reindex(r.index).fillna(0)
     eq = (1 + r).cumprod()
@@ -96,6 +97,6 @@ def perf(r: pd.Series, spy: pd.Series, label: str) -> dict:
         "Sharpe": r.mean() / r.std() * np.sqrt(252),
         "最大回撤": (eq / eq.cummax() - 1).min(),
         "月度胜率(>0)": (m > 0).mean(),
-        "月度跑赢SPY": (m > ms).mean(),
-        "年度跑赢SPY": (y > ys).mean(),
+        "月度跑赢基准": (m > ms).mean(),
+        "年度跑赢基准": (y > ys).mean(),
     }

@@ -1,7 +1,7 @@
 """事件研究：创52周新高之后 N 日的胜率与收益。
 
 入场：事件日(t) 次日开盘价；出场：t+h 日收盘价。
-胜率(绝对)：收益>0 的比例；胜率(超额)：跑赢同期 SPY 的比例。
+胜率(绝对)：收益>0 的比例；胜率(超额)：跑赢同期基准（SPY 或 IWM）的比例。
 """
 from __future__ import annotations
 
@@ -9,51 +9,61 @@ import numpy as np
 import pandas as pd
 
 HORIZONS = [5, 20, 60, 120, 250]
+EVENT_COLS = ["prox", "fip", "resmom", "max21", "vol_ratio", "days_since_high", "sector_mom6",
+              "above200", "ath", "vol60", "mom12_1"]
 
 
-def forward_returns(C: pd.DataFrame, O: pd.DataFrame, h: int) -> pd.DataFrame:
-    """t 日信号 → t+1 开盘买入 → t+h 收盘卖出"""
-    return C.shift(-h) / O.shift(-1) - 1
+def _fwd(C: np.ndarray, O: np.ndarray, h: int) -> np.ndarray:
+    """t 日信号 → t+1 开盘买入 → t+h 收盘卖出（numpy，行=日期）"""
+    out = np.full(C.shape, np.nan, dtype="float64")
+    if len(C) > h:
+        out[:-h] = C[h:] / O[1:len(C) - h + 1] - 1
+    return out
 
 
-def build_events(f: dict, fresh_gap: int = 20, start: str = "2000-01-01") -> pd.DataFrame:
-    stocks = f["stocks"]
-    C, O = f["close"], f["open"]
-    nh = f["new_high"].fillna(False) & f["liquid"].fillna(False)
-    # "新鲜"新高：之前 fresh_gap 天内没有出现过新高，避免同一段上涨重复计数
-    recent = f["new_high"].fillna(False).astype(int).shift(1).rolling(fresh_gap, min_periods=1).sum()
-    ev = nh & (recent == 0)
-    ev = ev.loc[start:]
+def build_events(f: dict, fresh_gap: int = 20, start: str = "2001-01-01") -> pd.DataFrame:
+    stocks, bench = f["stocks"], f["bench"]
+    dates = f["close"].index
+    s0 = dates.searchsorted(pd.Timestamp(start))
+    nh_all = f["new_high"].fillna(False).to_numpy(bool)
+    recent = pd.DataFrame(nh_all.astype("int8")).shift(1).rolling(fresh_gap, min_periods=1).sum().to_numpy()
+    ev = (nh_all & f["liquid"].fillna(False).to_numpy(bool) & (recent == 0)).copy()
+    ev[:s0] = False
+    ri, ci = np.nonzero(ev)
 
-    cols = ["prox", "fip", "resmom", "max21", "vol_ratio", "days_since_high", "sector_mom6",
-            "above200", "ath", "vol60", "mom12_1"]
-    stacked = ev.stack()
-    idx = stacked[stacked].index
-    df = pd.DataFrame(index=idx)
-    for c in cols:
-        df[c] = f[c].stack(future_stack=True).reindex(idx).values
-    df["regime"] = f["regime"].reindex(idx.get_level_values(0)).values
+    df = pd.DataFrame({"date": dates[ri], "sym": np.array(stocks)[ci]})
+    for c in EVENT_COLS:
+        df[c] = f[c].to_numpy()[ri, ci]
+    df["regime"] = f["regime"].to_numpy()[ri]
+    C = f["close"][stocks].to_numpy("float64")
+    O = f["open"][stocks].to_numpy("float64")
+    Cb = f["close"][[bench]].to_numpy("float64")
+    Ob = f["open"][[bench]].to_numpy("float64")
     for h in HORIZONS:
-        fr = forward_returns(C[stocks], O[stocks], h)
-        spy = forward_returns(C[["SPY"]], O[["SPY"]], h)["SPY"]
-        df[f"r{h}"] = fr.stack(future_stack=True).reindex(idx).values
-        df[f"x{h}"] = df[f"r{h}"] - spy.reindex(idx.get_level_values(0)).values
-    df.index.names = ["date", "sym"]
-    return df
+        r = _fwd(C, O, h)[ri, ci]
+        b = _fwd(Cb, Ob, h)[ri, 0]
+        df[f"r{h}"] = r
+        df[f"x{h}"] = r - b
+    return df.set_index(["date", "sym"])
 
 
-def baseline(f: dict, start: str = "2000-01-01") -> dict:
+def baseline(f: dict, start: str = "2001-01-01") -> dict:
     """无条件基准：所有满足流动性条件的 股票-日 随机入场。"""
-    stocks = f["stocks"]
-    C, O = f["close"], f["open"]
-    liq = f["liquid"].loc[start:].fillna(False)
+    stocks, bench = f["stocks"], f["bench"]
+    s0 = f["close"].index.searchsorted(pd.Timestamp(start))
+    C = f["close"][stocks].to_numpy("float64")
+    O = f["open"][stocks].to_numpy("float64")
+    Cb = f["close"][[bench]].to_numpy("float64")
+    Ob = f["open"][[bench]].to_numpy("float64")
+    liq = f["liquid"].fillna(False).to_numpy(bool).copy()
+    liq[:s0] = False
     out = {}
     for h in HORIZONS:
-        fr = forward_returns(C[stocks], O[stocks], h).loc[start:]
-        spy = forward_returns(C[["SPY"]], O[["SPY"]], h)["SPY"].loc[start:]
-        r = fr.where(liq).stack().dropna()
-        x = (fr.sub(spy, axis=0)).where(liq).stack().dropna()
-        out[h] = dict(win=(r > 0).mean(), xwin=(x > 0).mean(), mean=r.mean(), xmean=x.mean(), n=len(r))
+        r = _fwd(C, O, h)
+        x = r - _fwd(Cb, Ob, h)
+        m = liq & np.isfinite(r) & np.isfinite(x)
+        rv, xv = r[m], x[m]
+        out[h] = dict(win=(rv > 0).mean(), xwin=(xv > 0).mean(), mean=rv.mean(), xmean=xv.mean(), n=int(m.sum()))
     return out
 
 
@@ -68,7 +78,7 @@ def summarize(ev: pd.DataFrame, label: str) -> dict:
 
 
 def subgroups(ev: pd.DataFrame) -> list[tuple[str, pd.DataFrame]]:
-    """各种"新高质量"条件下的分组。分位数按年内横截面计算，避免用到未来分布。"""
+    """各种"新高质量"条件下的分组。分位数按年内横截面计算。"""
     e = ev.copy()
     year = e.index.get_level_values("date").year
     for c in ["fip", "resmom", "sector_mom6"]:

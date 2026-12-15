@@ -43,6 +43,8 @@ def simulate(ev: pd.DataFrame, f: dict, k_atr: float = 3.0, max_hold: int = 250,
                 exit_px = c[exit_i]
                 reason = "time" if t + max_hold < len(dates) - 1 else "open"
             if np.isnan(exit_px):
+                exit_px = c[exit_i - 1] if reason == "stop" else exit_px
+            if np.isnan(exit_px):
                 continue
             ret = (exit_px * (1 - cost)) / (entry * (1 + cost)) - 1
             r_mult = ret / (k_atr * a[t] / entry)  # 以初始风险(k×ATR)计的 R 倍数
@@ -66,12 +68,14 @@ def stats(tr: pd.DataFrame, label: str) -> dict:
     }
 
 
-def random_entries(f: dict, n: int, start: str = "2000-01-01", seed: int = 0) -> pd.DataFrame:
+def random_entries(f: dict, n: int, start: str = "2001-01-01", seed: int = 0) -> pd.DataFrame:
     """对照组：从满足流动性条件的 股票-日 中随机抽取 n 个入场点。"""
-    liq = f["liquid"].loc[start:].iloc[:-260].fillna(False).stack()
-    idx = liq[liq].index
+    dates = f["close"].index
+    liq = f["liquid"].fillna(False).to_numpy(bool).copy()
+    liq[: dates.searchsorted(pd.Timestamp(start))] = False
+    liq[-260:] = False
+    ri, ci = np.nonzero(liq)
     rng = np.random.default_rng(seed)
-    pick = idx[np.sort(rng.choice(len(idx), size=min(n, len(idx)), replace=False))]
-    out = pd.DataFrame(index=pick)
-    out.index.names = ["date", "sym"]
-    return out
+    k = np.sort(rng.choice(len(ri), size=min(n, len(ri)), replace=False))
+    idx = pd.MultiIndex.from_arrays([dates[ri[k]], np.array(f["stocks"])[ci[k]]], names=["date", "sym"])
+    return pd.DataFrame(index=idx)

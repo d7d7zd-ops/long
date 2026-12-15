@@ -104,10 +104,13 @@ def download_all(start: str = "1998-01-01", workers: int = 8) -> dict[str, pd.Da
     return load_panel()
 
 
-def load_panel() -> dict[str, pd.DataFrame]:
-    """返回 {字段: DataFrame(日期 x 代码)}"""
+def load_panel(symbols=None) -> dict[str, pd.DataFrame]:
+    """返回 {字段: DataFrame(日期 x 代码)}，float32，1998 年起。symbols=None 时加载全部。"""
     files = sorted((DATA_DIR / "daily").glob("*.parquet"))
-    frames = {f.stem: pd.read_parquet(f) for f in files}
+    if symbols is not None:
+        want = set(symbols)
+        files = [f for f in files if f.stem in want]
+    frames = {f.stem: pd.read_parquet(f).loc["1998-01-01":].astype("float32") for f in files}
     fields = ["open", "high", "low", "close", "volume", "dollar_vol"]
     panel = {k: pd.DataFrame({s: d[k] for s, d in frames.items()}).sort_index() for k in fields}
     return panel
@@ -165,3 +168,57 @@ def membership_mask(index: pd.DatetimeIndex, columns, close: pd.DataFrame) -> tu
         mask.loc[a:b, s] = True
         info["kept"] += 1
     return mask, info
+
+
+# ---------------- 全市场（用于中小盘研究） ----------------
+TICKER_URL = "https://raw.githubusercontent.com/rreichel3/US-Stock-Symbols/main/{ex}/{ex}_full_tickers.json"
+SMID_ETFS = ["IWM", "IJR", "IJH", "MDY"]
+_EXCLUDE = (r"Unit|Warrant|Right|Preferred|Depositary|Notes|Debenture|Acquisition Corp|Trust|Fund|ETF|"
+            r"Partners L\.?P|Limited Partnership|%|Subordinated")
+
+
+def load_all_listed() -> pd.DataFrame:
+    """当前在 NASDAQ/NYSE/AMEX 上市的美国普通股（剔除 SPAC、权证、优先股、ADR、信托/基金、MLP）。
+
+    注意：只包含【今天仍上市】的公司，已退市的中小盘公司全部缺失。
+    """
+    rows = []
+    for ex in ["nasdaq", "nyse", "amex"]:
+        path = DATA_DIR / f"{ex}_full_tickers.json"
+        if not path.exists():
+            path.write_bytes(_get(TICKER_URL.format(ex=ex)))
+        for d in json.loads(path.read_text()):
+            d["exchange"] = ex
+            rows.append(d)
+    df = pd.DataFrame(rows)
+    keep = (~df["name"].str.contains(_EXCLUDE, case=False, regex=True)
+            & ~df["symbol"].str.contains(r"[\^/ ]", regex=True)
+            & df["country"].isin(["United States", ""])
+            & (pd.to_numeric(df["marketCap"], errors="coerce") > 0))
+    df = df[keep].drop_duplicates("symbol").copy()
+    df["yahoo"] = df["symbol"].str.replace(".", "-", regex=False)
+    return df.reset_index(drop=True)
+
+
+def download_all_listed(workers: int = 8) -> None:
+    syms = list(load_all_listed()["yahoo"]) + SMID_ETFS
+    out_dir = DATA_DIR / "daily"
+    have = {p.stem for p in out_dir.glob("*.parquet")}
+    todo = [s for s in syms if s not in have]
+    print(f"to download: {len(todo)}")
+    n_ok = 0
+
+    def job(s):
+        try:
+            df = fetch_yahoo(s, "1998-01-01").astype("float32")
+            df.to_parquet(out_dir / f"{s}.parquet")
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    with ThreadPoolExecutor(workers) as ex:
+        for i, ok in enumerate(ex.map(job, todo), 1):
+            n_ok += ok
+            if i % 500 == 0:
+                print(f"  {i}/{len(todo)} ok={n_ok}")
+    print(f"done ok={n_ok}/{len(todo)}")

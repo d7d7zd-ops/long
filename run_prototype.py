@@ -15,7 +15,7 @@ import pandas as pd
 from quant import event_study as es
 from quant import portfolio as pf
 from quant import trades as tr
-from quant.data import load_panel
+from quant.data import ETFS, load_constituents, load_panel
 from quant.factors import build
 
 ROOT = Path(__file__).resolve().parent
@@ -57,10 +57,12 @@ def hcols(hs):
     return ["组别", "事件数"] + [f"{h}日{x}" for h in hs for x in ["胜率", "超额胜率", "均超额"]]
 
 
-def run(panel, universe: str) -> dict:
+def run(panel, universe: str, cost: float = 0.001, top: int = 25) -> dict:
+    """cost: 单边交易成本；top: 组合持股数。基准：标普500 用 SPY，中小盘用 IWM。"""
     t0 = time.time()
     f = build(panel, universe)
-    out = {"f": f}
+    bench = f["bench"]
+    out = {"f": f, "bench": bench}
     # 1. 事件研究
     ev = es.build_events(f)
     base = es.baseline(f)
@@ -73,25 +75,27 @@ def run(panel, universe: str) -> dict:
     out["events"] = pd.DataFrame(rows)
     yr = ev.index.get_level_values("date").year
     out["periods"] = pd.DataFrame([es.summarize(ev[(yr >= a) & (yr <= b)], lab) for lab, a, b in
-                                   [("2000-2009", 2000, 2009), ("2010-2019", 2010, 2019), ("2020-至今", 2020, 2030)]])
+                                   [("2001-2009", 2001, 2009), ("2010-2019", 2010, 2019), ("2020-至今", 2020, 2030)]])
     # 2. 逐笔交易
     rnd = tr.random_entries(f, len(ev))
     rows = []
     for k in [2.0, 3.0, 4.0]:
-        rows.append(tr.stats(tr.simulate(rnd, f, k_atr=k), f"对照: 随机入场 | {k:.0f}×ATR"))
+        rows.append(tr.stats(tr.simulate(rnd, f, k_atr=k, cost=cost), f"对照: 随机入场 | {k:.0f}×ATR"))
         for lab in ["全部新鲜52周新高", "大盘多头 (SPY>200MA)", "组合: 多头+平滑+残差强+非彩票"]:
-            rows.append(tr.stats(tr.simulate(groups[lab], f, k_atr=k), f"{lab} | {k:.0f}×ATR"))
+            rows.append(tr.stats(tr.simulate(groups[lab], f, k_atr=k, cost=cost), f"{lab} | {k:.0f}×ATR"))
     out["trades"] = pd.DataFrame(rows)
     # 3. 月度组合
-    spy = f["ret"]["SPY"].loc["2001-01-01":].fillna(0)
-    res = {"SPY": spy, "等权股票池": pf.benchmark_ew(f)}
+    spy = f["ret"][bench].loc["2001-01-01":].fillna(0)
+    res = {bench: spy, "等权股票池": pf.benchmark_ew(f)}
+    if bench != "SPY":
+        res["SPY"] = f["ret"]["SPY"].loc["2001-01-01":].fillna(0)
     for v in VARIANTS:
-        res[v] = pf.backtest(f, v)
-    res["E_D+大盘过滤+波动率目标"] = pf.backtest(f, "D", regime=True, vol_target=0.15)
-    res["H+大盘过滤+波动率目标"] = pf.backtest(f, "H_新高池内按残差动量", regime=True, vol_target=0.15)
+        res[v] = pf.backtest(f, v, top=top, cost=cost)
+    res["E_D+大盘过滤+波动率目标"] = pf.backtest(f, "D", top=top, cost=cost, regime=True, vol_target=0.15)
+    res["H+大盘过滤+波动率目标"] = pf.backtest(f, "H_新高池内按残差动量", top=top, cost=cost, regime=True, vol_target=0.15)
     out["portfolio"] = pd.DataFrame([pf.perf(r, spy, k) for k, r in res.items()])
     yearly = pd.DataFrame({k: (1 + r).resample("YE").prod() - 1 for k, r in res.items()
-                           if k in ["SPY", "等权股票池", "A_仅接近度", "H_新高池内按残差动量", "H+大盘过滤+波动率目标"]})
+                           if k in [bench, "等权股票池", "A_仅接近度", "H_新高池内按残差动量", "H+大盘过滤+波动率目标"]})
     yearly.index = pd.Index(yearly.index.year.astype(str), name="年份")
     out["yearly"] = yearly.reset_index()
     out["returns"] = pd.DataFrame(res)
@@ -101,7 +105,8 @@ def run(panel, universe: str) -> dict:
 
 def main():
     OUT.mkdir(exist_ok=True)
-    panel = load_panel()
+    hist = pd.read_csv(ROOT / "data" / "sp500_ticker_start_end.csv")["ticker"].str.replace(".", "-", regex=False)
+    panel = load_panel(set(load_constituents()["yahoo"]) | set(hist) | set(ETFS))
     R = {u: run(panel, u) for u in ["pit", "current"]}
     P, C = R["pit"], R["current"]
     info = P["f"]["membership_info"]
