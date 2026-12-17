@@ -45,9 +45,9 @@ def fmt(df: pd.DataFrame, num_cols=()) -> str:
     d = df.copy()
     for c in d.columns:
         if c in num_cols:
-            d[c] = d[c].map(lambda v: f"{v:,.2f}" if isinstance(v, float) else f"{v:,}")
+            d[c] = d[c].map(lambda v: "—" if pd.isna(v) else (f"{v:,.2f}" if isinstance(v, float) else f"{v:,}"))
         elif d[c].dtype.kind == "f":
-            d[c] = d[c].map(lambda v: f"{v:.1%}")
+            d[c] = d[c].map(lambda v: "—" if pd.isna(v) else f"{v:.1%}")
         elif d[c].dtype.kind == "i":
             d[c] = d[c].map(lambda v: f"{v:,}")
     return d.to_markdown(index=False)

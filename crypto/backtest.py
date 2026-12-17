@@ -80,6 +80,7 @@ def load_panels() -> Panels:
 class Result:
     name: str
     pnl: pd.Series          # 每日收益（按占用资金）
+    comp: pd.DataFrame      # 收益拆分：资金费 / 基差 / 成本
     n_pos: pd.Series        # 每日持仓数量
     turnover: float         # 年化换手（名义/资金）
     vol_held: float         # 持仓币种的 30 日均成交额中位数
@@ -87,27 +88,30 @@ class Result:
     n_up30: int             # 空头腿单日上涨超过 30% 的次数（3 倍杠杆有爆仓风险）
 
 
-def _rotation(signal: pd.DataFrame, eligible: pd.DataFrame, n: int, enter: float, exit_: float) -> pd.DataFrame:
-    """每天按信号排名选前 n 个（年化信号 > enter），持有直到信号 < exit_ 或排名掉出前 2n。
-    返回持仓掩码（第 d 行 = 第 d 天收盘后决定、第 d+1 天持有）。"""
-    sig = signal.where(eligible)
-    rank = sig.rank(axis=1, ascending=False)
-    held = pd.DataFrame(False, index=sig.index, columns=sig.columns)
-    cur: set[str] = set()
-    S, R = sig.to_numpy(), rank.to_numpy()
-    cols = np.array(sig.columns)
-    H = np.zeros(S.shape, bool)
+def _rotation(signal: pd.DataFrame, eligible: pd.DataFrame, n: int, enter: float, exit_: float,
+              rank_mult: float = 2.0, signed: bool = False) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """每天按信号（signed=True 时按绝对值）排名，选前 n 个且信号 > enter 的币；
+    持有到 方向×信号 < exit_ 或排名掉出前 rank_mult×n。方向在进场时确定，持有期间不变。
+    返回 (持仓掩码, 方向)；第 d 行 = 第 d 天收盘后决定、第 d+1 天持有。"""
+    sig = signal.where(eligible).to_numpy()
+    mag = np.abs(sig) if signed else sig
+    rank = pd.DataFrame(mag).rank(axis=1, ascending=False).to_numpy()
+    H = np.zeros(sig.shape, bool)
+    D = np.zeros(sig.shape)
+    cur: dict[int, float] = {}
     for i in range(len(sig)):
-        s, r = S[i], R[i]
-        keep = {c for c in cur if (j := np.searchsorted(cols, c)) is not None
-                and np.isfinite(s[j]) and s[j] > exit_ and r[j] <= 2 * n}
-        cand = [cols[j] for j in np.argsort(-np.nan_to_num(s, nan=-np.inf))
-                if np.isfinite(s[j]) and s[j] > enter and cols[j] not in keep][: max(0, n - len(keep))]
-        cur = keep | set(cand)
-        for c in cur:
-            H[i, np.searchsorted(cols, c)] = True
-    held[:] = H
-    return held
+        s, m, r = sig[i], mag[i], rank[i]
+        cur = {j: d for j, d in cur.items() if np.isfinite(s[j]) and d * s[j] > exit_ and r[j] <= rank_mult * n}
+        order = np.argsort(-np.nan_to_num(m, nan=-np.inf))
+        for j in order:
+            if len(cur) >= n or not np.isfinite(m[j]) or m[j] <= enter:
+                break
+            if j not in cur:
+                cur[j] = float(np.sign(s[j])) if signed else 1.0
+        for j, d in cur.items():
+            H[i, j], D[i, j] = True, d
+    return (pd.DataFrame(H, index=signal.index, columns=signal.columns),
+            pd.DataFrame(D, index=signal.index, columns=signal.columns))
 
 
 def simulate(p: Panels, held: pd.DataFrame, kind: str, cost: float, name: str, n: int,
@@ -117,19 +121,23 @@ def simulate(p: Panels, held: pd.DataFrame, kind: str, cost: float, name: str, n
     w = held.astype(float) / n
     w = w.shift(1).fillna(0.0)                    # 决定日的下一天开始持有
     if kind == "spot_perp":
-        f = funding.fillna(0.0)
-        leg = (f + p.sr.fillna(0.0) - p.pr.fillna(0.0))
+        fund = (w * funding.fillna(0.0)).sum(axis=1)
+        basis = (w * (p.sr.fillna(0.0) - p.pr.fillna(0.0))).sum(axis=1)
+        ws = w
         cap = CAP_SPOT_PERP
     else:
-        leg = (direction.shift(1).fillna(0.0) * (p.fo - p.fb)).fillna(0.0)
+        ws = w * direction.shift(1).fillna(0.0)   # 带方向的权重：方向反转 = 平仓再反向开仓
+        fund = (ws * (p.fo - p.fb).fillna(0.0)).sum(axis=1)
+        basis = fund * 0.0
         cap = CAP_PERP_PERP
-    turn = w.diff().abs().sum(axis=1).fillna(w.iloc[0].abs().sum())
-    pnl = ((w * leg).sum(axis=1) - turn * cost) / cap
+    turn = ws.diff().abs().sum(axis=1).fillna(ws.iloc[0].abs().sum())
+    comp = pd.DataFrame({"funding": fund, "basis": basis, "cost": -turn * cost}) / cap
+    pnl = comp.sum(axis=1)
     sl = slice(start, end)
-    pnl, wv = pnl.loc[sl], w.loc[sl]
+    pnl, wv, comp = pnl.loc[sl], w.loc[sl], comp.loc[sl]
     ups = p.pr.loc[sl].where(wv > 0) if kind == "spot_perp" else p.pr.loc[sl].abs().where(wv > 0)
     yrs = len(pnl) / 365
-    return Result(name, pnl, (wv > 0).sum(axis=1), float(turn.loc[sl].sum() / cap / yrs),
+    return Result(name, pnl, comp, (wv > 0).sum(axis=1), float(turn.loc[sl].sum() / cap / yrs),
                   float(np.nanmedian(p.vol.loc[sl].where(wv > 0).to_numpy())),
                   float(np.nanmax(ups.to_numpy())) if np.isfinite(ups.to_numpy()).any() else np.nan,
                   int((ups > 0.30).sum().sum()))
@@ -147,6 +155,9 @@ def perf(r: Result) -> dict:
         "最大回撤": (eq / eq.cummax() - 1).min(),
         "最差单日": x.min(),
         "亏损天数占比": (x < 0).mean(),
+        "资金费/年": r.comp["funding"].mean() * 365,
+        "基差/年": r.comp["basis"].mean() * 365,
+        "成本/年": r.comp["cost"].mean() * 365,
         "平均持仓数": r.n_pos.mean(),
         "年换手(倍)": r.turnover,
         "持仓币成交额中位数(百万U)": r.vol_held / 1e6,
